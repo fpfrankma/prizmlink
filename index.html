@@ -1,0 +1,236 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>PrismLink • Optical transfer</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#091419;color:#edfaf8;font:16px/1.5 system-ui}main{max-width:680px;margin:auto;padding:6vh 20px}h1{letter-spacing:-2px;font-size:40px;margin:12px 0}small,label,p{color:#adbec3}b{color:#77e4c4;letter-spacing:2px;font-size:12px}section{background:#122329;border:1px solid #2a4147;padding:20px;border-radius:20px;margin:18px 0}button,a,select,input::file-selector-button{background:#213940;color:white;border:none;font:inherit;border-radius:11px;padding:12px 16px;cursor:pointer;margin:5px 3px 5px 0}button.active,.go,a{color:#08251f;background:#74ebc3;font-weight:650}button:disabled{opacity:.45}input{max-width:100%;font-size:15px}progress{width:100%;accent-color:#74ebc3}output{display:block;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:10px 0}canvas,video{width:100%;display:block}#stage{position:fixed;inset:0;background:black;z-index:2}#stage canvas{height:calc(100% - 52px);object-fit:contain;image-rendering:pixelated}footer{height:52px;text-align:center;font-size:14px}footer button{padding:8px}#camera{max-height:55vh}a{display:inline-block;text-decoration:none}[hidden]{display:none!important}
+@media(orientation:landscape) and (max-height:520px){main{padding:0 12px;max-width:none}body.live header,body.live p,body.live small,body.live #settings{display:none}body.live section{margin:0;padding:4px}body.live video{float:left;width:65%;max-height:95vh}body.live output{font-size:14px}}
+</style>
+<main><header><b>◩ &nbsp; OPTICAL TRANSFER &nbsp; / &nbsp; 01</b><h1>PrismLink</h1>
+<button id="tx">Send</button><button id="rx">Receive</button></header>
+<div id="settings"><label>Grid <select id="mode"><option value="1">Safe · 160</option><option value="2">Balanced · 320</option><option value="4">Experimental · 640</option></select></label></div>
+<section id="sender"><b>MAC &nbsp; / &nbsp; SOURCE</b><p>Choose a file up to 200 MiB or generate a 2 MB test. Match the grid on both devices.</p>
+<input id="pick" type="file"><br><button id="sample">Generate test</button>
+<label>Frames/s <select id="fps"><option>10</option><option selected>20</option><option>30</option><option>45</option><option>60</option></select></label>
+<output id="info">No file selected</output><button class="go" id="play" disabled>Start display</button>
+<p>Rapidly changing patterns. Avoid use if sensitive to flashing images.</p></section>
+<section id="receiver"><video id="camera" autoplay muted playsinline></video><b>IPHONE &nbsp; / &nbsp; CAMERA</b>
+<p>Use landscape. Center the display with all four green markers visible, one in each quadrant. Keep the phone steady.</p>
+<button class="go" id="scan">Start camera</button><button id="stop" hidden>Pause</button><button id="clear">Reset</button>
+<output id="message">Ready to scan</output><progress id="meter" max="1" value="0"></progress><output id="stats"></output><a hidden id="save">Save file</a></section>
+<small>Local processing only. Keep this page open. Anyone who can see the display can capture the file.</small></main>
+<div id="stage" hidden><canvas id="screenData"></canvas><footer><span id="position"></span> <button id="pause">Pause</button> <button id="end">Stop</button></footer></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), limit=200*1024*1024, bytes=n=>new Uint8Array(n);
+const crcTable=Uint32Array.from({length:256},(_,i)=>{
+ for(let k=0;k<8;k++)i=i&1?0xedb88320^(i>>>1):i>>>1;return i>>>0
+});
+function crc(a,n=a.length){
+ let c=-1;for(let i=0;i<n;i++)c=crcTable[(c^a[i])&255]^(c>>>8);return (~c)>>>0
+}
+const digest=async a=>new Uint8Array(await crypto.subtle.digest('SHA-256',a));
+const hex=a=>Array.from(a,b=>b.toString(16).padStart(2,'0')).join('');
+// Rows form independent records. A refresh crossing one row need not spoil other rows.
+function grid(s){
+ let w=160*s,h=96*s,len=w*8/4;
+ return {w,h,len,cap:len-16,rows:h/8,m:8*s,W:w+16*s,H:h+16*s}
+}
+let g=grid(1),source,tag,blockCount,frame=0,pass=0,playing=false,stamp=0;
+const cv=$('screenData'),ctx=cv.getContext('2d'), palette=[[16,16,16],[16,110,240],[240,110,16],[240,240,240]];
+function size(){
+ g=grid(+$('mode').value);cv.width=g.W;cv.height=g.H;
+ ctx.fillStyle='black';ctx.fillRect(0,0,g.W,g.H);
+ ctx.fillStyle='#00ff00';
+ for(let x of [0,g.W-g.m])for(let y of [0,g.H-g.m])ctx.fillRect(x,y,g.m,g.m);
+ if(source)blockCount=Math.ceil(source.length/g.cap)
+}
+function render(f,round=0){
+ const {w,h,len,cap,rows,m}=g,img=ctx.createImageData(w,h),p=img.data;
+ const buf=bytes(len),v=new DataView(buf.buffer);let o=0;
+ for(let r=0;r<rows;r++){
+  const k=(f*rows+r+round*7)%blockCount;
+  buf.fill(0);v.setUint32(0,tag);v.setUint32(4,source.length);v.setUint32(8,k);
+  buf.set(source.subarray(k*cap,(k+1)*cap),12);v.setUint32(len-4,crc(buf,len-4));
+  for(let i=0;i<len;i++){
+   // Whiten long constant areas, including padding.
+   let b=buf[i]^((i*149+71)&255);
+   for(let j=0;j<8;j+=2){
+    let col=palette[(b>>j)&3];p[o++]=col[0];p[o++]=col[1];p[o++]=col[2];p[o++]=255
+   }
+  }
+ }
+ ctx.putImageData(img,m,m)
+}
+let job=0;
+async function prepare(file){
+ const id=++job;$('play').disabled=true;source=null;
+ if(!file||file.size>limit){$('info').textContent='Choose a file up to 200 MiB.';return}
+ $('info').textContent='Preparing…';
+ let payload=new Uint8Array(await file.arrayBuffer()),hash=await digest(payload);
+ if(id!==job)return;
+ source=bytes(payload.length+160);source.set(hash);source.set(new TextEncoder().encode(file.name).slice(0,127),32);
+ source.set(payload,160);tag=new DataView(hash.buffer).getUint32(0);size();
+ $('info').textContent=file.name+' · '+file.size.toLocaleString()+' bytes · SHA-256 '+hex(hash);
+ $('play').disabled=false
+}
+$('sample').onclick=()=>{
+ let a=bytes(2000000);for(let i=0;i<a.length;i+=65536)crypto.getRandomValues(a.subarray(i,i+65536));
+ prepare(new File([a],'prism-test.bin')).catch(report)
+};
+$('pick').onchange=e=>prepare(e.target.files[0]).catch(report);
+function tick(t){
+ if(!playing)return;
+ const period=1000/+$('fps').value;
+ if(t>=stamp-1){
+  render(frame,pass);stamp=Math.max(stamp+period,t+period*.6);
+  let count=Math.ceil(blockCount/g.rows);
+  $('position').textContent='Pass '+(pass+1)+' · '+(frame+1)+' / '+count;
+  if(++frame>=count){frame=0;pass++}
+ }
+ requestAnimationFrame(tick)
+}
+$('play').onclick=()=>{
+ $('stage').hidden=false;$('stage').requestFullscreen?.().catch(()=>{});
+ frame=pass=stamp=0;playing=true;$('pause').textContent='Pause';requestAnimationFrame(tick)
+};
+$('pause').onclick=()=>{playing=!playing;$('pause').textContent=playing?'Pause':'Resume';if(playing)requestAnimationFrame(tick)};
+$('end').onclick=()=>{playing=false;$('stage').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
+document.onkeydown=e=>{if(e.key==='Escape')$('end').click()};
+// Locate the four green squares, then map data-cell centers into the camera image.
+function markers(p,W,H){
+ let found=[null,null,null,null],stride=Math.max(1,Math.floor(W/800));
+ function green(x,y){
+  let i=(y*W+x)*4;
+  return p[i+1]>95&&p[i+1]>p[i]+56&&p[i+1]>p[i+2]+56
+ }
+ for(let y=0;y<H;y+=stride)for(let x=0;x<W;x+=stride){
+  if(!green(x,y))continue;
+  let l=x;while(x<W&&green(x,y))x+=stride;
+  let span=x-l;if(span<W/65||span>W/12)continue;
+  let cx=Math.floor((l+x-stride)/2),q=(cx>W/2?1:0)+(y>H/2?2:0);
+  if(found[q]&&found[q].span>=span)continue;
+  let top=y,bot=y;
+  while(top>0&&green(cx,top-1))top--;
+  while(bot+1<H&&green(cx,bot+1))bot++;
+  if(bot-top<span*.55||bot-top>span*1.6)continue;
+  let cy=Math.round((top+bot)/2),a=cx,b=cx;
+  while(a>0&&green(a-1,cy))a--;while(b+1<W&&green(b+1,cy))b++;
+  found[q]={x:(a+b+1)/2,y:(top+bot+1)/2,span}
+ }
+ return found.every(Boolean)?found:null
+}
+function transform([a,b,c,d]){
+ const dx=b.x-d.x,ex=c.x-d.x,dy=b.y-d.y,ey=c.y-d.y,
+ sx=a.x-b.x-c.x+d.x,sy=a.y-b.y-c.y+d.y,det=dx*ey-ex*dy;
+ let u=(sx*ey-ex*sy)/det,v=(dx*sy-sx*dy)/det;
+ return [b.x-a.x+u*b.x,c.x-a.x+v*c.x,a.x,b.y-a.y+u*b.y,c.y-a.y+v*c.y,a.y,u,v]
+}
+const fixes=new Map();
+function repair(buf,v){
+ let n=buf.length-4,delta=(crc(buf,n)^v.getUint32(n))>>>0;
+ if(!delta)return true;
+ // CRC linearity gives the position of a single flipped bit.
+ if(!fixes.has(n)){
+  let table=new Map();
+  for(let j=0;j<8;j++){
+   let s=crcTable[1<<j];
+   for(let i=n-1;i>=0;i--){table.set(s,8*i+j);s=(crcTable[s&255]^(s>>>8))>>>0}
+   table.set((1<<(j+24))>>>0,8*n+j);table.set(1<<j,8*(n+3)+j);
+   table.set(1<<(j+8),8*(n+2)+j);table.set(1<<(j+16),8*(n+1)+j)
+  }
+  fixes.set(n,table)
+ }
+ let bit=fixes.get(n).get(delta);if(bit===undefined)return false;
+ buf[bit>>3]^=1<<(bit&7);return crc(buf,n)===v.getUint32(n)
+}
+function decode(p,W,H,accept){
+ let pts=markers(p,W,H);if(!pts)return -1;
+ let [a,b,c,d,e,f,h,i]=transform(pts),{w,rows,len,m}=g;
+ let buf=bytes(len),v=new DataView(buf.buffer),valid=0;
+ for(let r=0;r<rows;r++){
+  let o=0;
+  for(let y=r*8;y<r*8+8;y++){
+   let t=(y+.5+m/2)/(g.h+m);
+   for(let x=0;x<w;x+=4){
+    let byte=0;
+    for(let j=0;j<4;j++){
+     let s=(x+j+.5+m/2)/(w+m),z=1/(1+h*s+i*t);
+     let X=Math.floor((a*s+b*t+c)*z),Y=Math.floor((d*s+e*t+f)*z),k=(Y*W+X)*4;
+     byte|=((p[k]>128?2:0)|(p[k+2]>128?1:0))<<(2*j)
+    }
+    buf[o]=byte^((o*149+71)&255);o++
+   }
+  }
+  if(repair(buf,v)){
+   valid++;accept(v.getUint32(0),v.getUint32(4),v.getUint32(8),buf.subarray(12,len-4))
+  }
+ }
+ return valid
+}
+let state=null,stream=null,epoch=0;
+const video=$('camera'),scratch=document.createElement('canvas'),grab=scratch.getContext('2d',{willReadFrequently:true});
+function report(err){$('message').textContent=String(err);$('info').textContent=String(err)}
+function halt(){
+ epoch++;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;
+ document.body.classList.remove('live');$('stop').hidden=true;$('scan').hidden=false
+}
+function reset(){
+ halt();state=null;$('mode').disabled=false;$('scan').disabled=false;
+ $('meter').value=0;$('stats').textContent='';$('message').textContent='Ready to scan';
+ if(!$('save').hidden)URL.revokeObjectURL($('save').href);$('save').hidden=true
+}
+async function finish(s){
+ halt();$('scan').disabled=true;$('message').textContent='Checking SHA-256…';
+ let body=s.data.subarray(160),hash=await digest(body);if(s!==state)return;
+ if(hex(hash)!==hex(s.data.subarray(0,32))){$('message').textContent='Hash mismatch. Reset and retry.';return}
+ let name=new TextDecoder().decode(s.data.subarray(32,160)).split('\0')[0].replace(/[^a-zA-Z0-9._ -]/g,'_');
+ $('save').download=name||'received.bin';$('save').href=URL.createObjectURL(new Blob([body],{type:'application/octet-stream'}));
+ $('save').hidden=false;$('message').textContent='Verified · '+name+' · '+hex(hash)
+}
+function accept(id,total,k,part){
+ if(total<160||total>limit+160||k>=Math.ceil(total/g.cap))return;
+ if(!state){
+  state={id,data:bytes(total),seen:bytes(Math.ceil(total/g.cap)),count:0,start:performance.now(),received:0};
+  $('mode').disabled=true
+ }
+ let s=state;if(id!==s.id||total!==s.data.length||s.seen[k])return;
+ let pos=k*g.cap,n=Math.min(total-pos,g.cap);s.data.set(part.subarray(0,n),pos);s.seen[k]=1;s.count++;s.received+=n;
+ if(s.count===s.seen.length)finish(s).catch(report)
+}
+function capture(token){
+ if(token!==epoch)return;
+ if(video.readyState>=2){
+  let w=video.videoWidth,h=video.videoHeight;
+  if(scratch.width!==w||scratch.height!==h){scratch.width=w;scratch.height=h}
+  grab.drawImage(video,0,0);let result=decode(grab.getImageData(0,0,w,h).data,w,h,accept);
+  if(state){
+   let s=state;$('meter').value=s.received/s.data.length;
+   $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.seen.length+' strips'
+  }
+  if(token!==epoch)return;
+  $('message').textContent=result<0?'Show all four green squares':result===0?'Check grid, focus and lighting':result+' / '+g.rows+' strips valid · '+w+' × '+h
+ }
+ let next=()=>capture(token);
+ if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(next);else requestAnimationFrame(next)
+}
+$('scan').onclick=async()=>{
+ let token=++epoch;
+ try{
+  if(!navigator.mediaDevices)throw Error('Open in Safari over HTTPS for camera access.');
+  let media=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:g.w>=640?3840:1920},height:{ideal:g.w>=640?2160:1080},frameRate:{ideal:60}}});
+  if(token!==epoch){media.getTracks().forEach(t=>t.stop());return}
+  stream=media;video.srcObject=stream;await video.play();if(token!==epoch)return;
+  $('scan').hidden=true;$('stop').hidden=false;document.body.classList.add('live');capture(token)
+ }catch(err){halt();report(err)}
+};
+$('clear').onclick=reset;$('stop').onclick=halt;
+$('mode').onchange=size;
+function view(rx){
+ if(!rx)halt();
+ $('receiver').hidden=!rx;$('sender').hidden=rx;
+ $('rx').classList.toggle('active',rx);$('tx').classList.toggle('active',!rx)
+}
+$('rx').onclick=()=>view(true);$('tx').onclick=()=>view(false);
+size();view(location.hash==='#receive'||matchMedia('(pointer:coarse)').matches)
+</script></html>

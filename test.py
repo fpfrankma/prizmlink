@@ -1,0 +1,45 @@
+"""Run with Python Playwright and Chrome or Chromium."""
+from playwright.sync_api import sync_playwright
+from pathlib import Path
+from shutil import which
+import hashlib
+with sync_playwright() as p:
+    browser=p.chromium.launch(executable_path=which('chromium') or which('google-chrome'))
+    page=browser.new_page()
+    page.on('pageerror', lambda e: print('ERROR',e))
+    page.goto(Path('index.html').resolve().as_uri())
+    for scale in [1,2,4]:
+        page.select_option('#mode',str(scale))
+        page.click('#sample')
+        page.wait_for_selector('#play:enabled')
+        expected=page.inner_text('#info').split()[-1]
+        print(scale,page.evaluate("""()=>{
+          let canvas=document.createElement('canvas'),cx=canvas.getContext('2d',{willReadFrequently:true});
+          let W=canvas.width=g.W*4+60,H=canvas.height=g.H*4+60;
+          function send(i,r){
+            render(i,r);cx.imageSmoothingEnabled=false;
+            cx.drawImage(cv,30,30,W-60,H-60);
+            let data=cx.getImageData(0,0,W,H).data;
+            for(let j=0;j<data.length;j+=4){
+              data[j]=data[j]*.8+15;data[j+2]=data[j+2]*.85+20
+            }
+            return decode(data,W,H,accept)
+          }
+          let record=bytes(g.len),v=new DataView(record.buffer);
+          v.setUint32(g.len-4,crc(record,g.len-4));record[7]^=16;
+          if(!repair(record,v)||record[7])throw Error('single bit repair');
+          record[2]^=3;if(repair(record,v))throw Error('bad CRC accepted');
+          let count=Math.ceil(blockCount/g.rows);
+          for(let i=count-1;i>=0;i--)if(i%7)send(i,0);
+          if(state.count===blockCount)throw Error('unexpected completion');
+          send(1,0);
+          for(let i=0;i<count;i++)send(i,1);
+          return [state.count,blockCount]
+        }"""))
+        page.click('#rx')
+        with page.expect_download(timeout=5000) as event:
+            page.click('#save',timeout=5000)
+        assert hashlib.sha256(event.value.path().read_bytes()).hexdigest()==expected
+        page.click('#clear')
+        page.click('#tx')
+    browser.close()
