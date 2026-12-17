@@ -16,16 +16,31 @@ async function suite(){
  const wait=async ok=>{for(let i=0;i<3000&&!ok();i++)await new Promise(r=>setTimeout(r,10));assert(ok())};
  // Camera exposures: normal, dim, bright and uneven top to bottom. A fixed threshold of 128 fails the last three.
  const tones=[c=>c*.8+15,c=>c*.4+6,c=>c*.45+125,(c,y,h)=>c*(.3+.6*y/h)+12];
+ // Every pass shows every source strip exactly once and each group's repairs once, at sizes from one
+ // strip up, with groups that do and do not line up with the rows. Only the last frame may repeat strips.
+ for(const R of [12,24,48])for(const N of [1,2,5,127,128,129,1583,3*128*R,3*128*R+1,20000])for(const share of [0,.25,1])for(let pass=0;pass<4;pass++){
+  const n=perGroup(N,share),G=groupsFor(N),out=layout(N,n,R,pass,share>0),slots=n*G,src=new Set(),reps=new Set();
+  assert.equal(out.length,Math.ceil(slots/R)*R);
+  for(const k of out)if(k>=0x80000000){assert(share>0);assert.equal(k>>>24,0x80);reps.add(k)}else{assert(k<N);src.add(k)}
+  assert.equal(src.size,N,N+' strips, '+src.size+' shown');
+  // Each group gets n strips in all: its sources and n minus that many repairs.
+  const per=new Int32Array(G);for(const k of reps)per[(k-0x80000000)%G]++;
+  if(share)for(let gi=0;gi<G;gi++)assert.equal(per[gi],n-groupSize(N,G,gi));
+  // Repairs of one pass are new: none repeats a number from another pass.
+  assert.equal(reps.size,share?slots-N:0);
+  if(share&&pass)for(const k of layout(N,n,R,pass-1,true))assert(!reps.has(k)||k<0x80000000,'repair reused')
+ }
+ console.log('PASS every pass shows every strip once');
  for(let scale of large?[4]:process.env.SCALES?.split(',').map(Number)??[1,2,4]){
   $('mode').value=scale;$('repair').value=0;
   const input=bytes(large?155600000:2000000);
   for(let k=0;k<input.length;k+=65536)crypto.getRandomValues(input.subarray(k,k+65536));
   await prepare({size:input.length,name:'sample.bin',arrayBuffer:async()=>input.buffer});
-  const tx=g,count=Math.ceil(blockCount/tx.rows),W=tx.W*2+20,H=tx.H*2+20,p=bytes(W*H*4);
+  const tx=g,count=frameCount,W=tx.W*2+20,H=tx.H*2+20,p=bytes(W*H*4);
   // Exact CRC-32: one flipped bit, in the data or in the CRC itself, is rejected rather than repaired.
-  let record=bytes(tx.len),v=new DataView(record.buffer);
-  v.setUint32(tx.len-4,crc(record,tx.len-4));assert(intact(record,v));
-  record[7]^=16;assert(!intact(record,v));record[7]^=16;record[tx.len-1]^=1;assert(!intact(record,v));
+  let one=bytes(tx.len),v=new DataView(one.buffer);
+  v.setUint32(tx.len-4,crc(one,tx.len-4));assert(intact(one,v));
+  one[7]^=16;assert(!intact(one,v));one[7]^=16;one[tx.len-1]^=1;assert(!intact(one,v));
   for(let y=0;y<tx.H*2;y++)for(let x=0;x<tx.W*2;x++)
    if((x<2*tx.m||x>=W-20-2*tx.m)&&(y<2*tx.m||y>=H-20-2*tx.m))p[((y+10)*W+x+10)*4+1]=220;
   // Show sender frame i to a camera at twice the size, then let the receiver scan it with its own grid.
@@ -38,7 +53,9 @@ async function suite(){
    }
    return scan(p,W,H)
   }
-  const frames=()=>Math.ceil((blockCount+repairs)/tx.rows);
+  const frames=()=>frameCount;
+  // The frame of a pass that shows strip k, and whether that frame is the only place it appears.
+  const shows=(k,round=0)=>layout(blockCount,each,tx.rows,round,repairs>0).reduce((a,id,j)=>id===k?[...a,Math.floor(j/tx.rows)]:a,[]);
   const idle=()=>wait(()=>state.done||!state.queue.size&&!state.timer&&!state.checking);
   const send=(i,round,tone)=>assert.equal(shoot(i,round,tone),tx.rows);
   const sweep=(round,skip=()=>false)=>{for(let i=0;i<count;i++)if(!skip(i))send(i,round,tones[i%4])};
@@ -50,10 +67,10 @@ async function suite(){
   const restart=()=>{reset();$('save').href=''};
 
   // Missing frames, out of order, under every exposure, then a second pass fills the gaps.
-  for(let i=count-1;i>=0;i--)if(i%7)send(i,0,tones[i%4]);
+  for(let i=count-1;i>=0;i--)if(i%7||large&&i%700)send(i,0,tones[i%4]);
   assert(state.count<blockCount);
   let before=state.count;send(1,0);assert.equal(state.count,before);
-  sweep(1,large?i=>i%7!==0&&(i+1)%7!==0&&i!==count-1:undefined);
+  if(large){for(let i=0;i<count;i+=700)send(i,0)}else sweep(1);
   assert.equal(state.count,blockCount);
   const file=await saved();assert(!state.mismatch);const direct=state.sums.slice();
   console.log(tx.w,'PASS',state.count,'strips',file.length,'bytes');restart();
@@ -73,8 +90,10 @@ async function suite(){
   if(large)continue;
 
   // A damaged strip whose CRC matched by chance, carrying wrong data for strip k.
-  // k sits mid-file, away from the strips the last frame of a pass repeats.
-  const junk=bytes(tx.cap).fill(7),bad=0xdeadbeef,k=blockCount>>1,fk=Math.floor(k/tx.rows);
+  // k is a strip shown once per pass, and not in the pass's last frame.
+  const junk=bytes(tx.cap).fill(7),bad=0xdeadbeef;
+  let k=blockCount>>1;while(shows(k).length!==1||shows(k)[0]===count-1)k++;
+  const fk=shows(k)[0];
   // Strip 0 must begin with the transfer ID, so a bad strip 0 cannot even start a transfer.
   accept(tag,source.length,0,junk,bad,tx);assert(state===null,'a bad strip 0 started a transfer');
   // Arriving first: the real strip disagrees with it and replaces it before the file completes.
@@ -111,6 +130,28 @@ async function suite(){
   const corners=markers(p,W,H).map(c=>[c.x,c.y]),near=2*tx.W+10-tx.m,far=2*tx.H+10-tx.m;
   assert.deepEqual(corners,[[10+tx.m,10+tx.m],[near,10+tx.m],[10+tx.m,far],[near,far]]);
   console.log(tx.w,'PASS recovery, conflicts, foreign file, grid detection, marker decoys');
+
+  // Diagnostics. Frames 0-5 with the third strip row dead, frame 6 without markers. The log keeps the
+  // rows read and the strips' numbers in screen order, and the row bar names the dead row.
+  restart();shoot(0,0);restart();
+  const dead=new Set([2]),order0=layout(blockCount,each,tx.rows,0,false);
+  for(let i=0;i<6;i++){assert.equal(shoot(i,0,undefined,dead),tx.rows-1);record(tx.rows-1,5,i===3?2:0)}
+  const keep=p.slice();p.fill(0);assert.equal(scan(p,W,H),-1);record(-1,4,0);p.set(keep);
+  const blob=logFile(),raw=new Uint8Array(await blob.arrayBuffer()),u32=new Uint32Array(raw.buffer);
+  assert.equal(u32[0],0x474c5250);
+  const info=JSON.parse(new TextDecoder().decode(raw.subarray(8,8+u32[1]))),words=new Uint32Array(raw.buffer,8+u32[1]+(4-u32[1]%4)%4);
+  assert.equal(info.rows,tx.rows);assert.equal(info.total,source.length);assert.equal(info.strips,blockCount);
+  let at=0;
+  for(let i=0;i<6;i++){
+   const t=words[at++],head=words[at++],n=head>>>18,mask=[words[at++],words[at++]];
+   assert.equal(head&3,2);assert.equal(head>>10&255,i===3?2:0);assert.equal(n,tx.rows-1);
+   const rowsRead=[];for(let r=0;r<tx.rows;r++)if(mask[r>>5]>>>(r&31)&1)rowsRead.push(r);
+   assert.deepEqual(rowsRead,[...Array(tx.rows).keys()].filter(r=>r!==2));
+   for(const r of rowsRead)assert.equal(words[at++],order0[i*tx.rows+r])
+  }
+  assert.equal(words[at+1]&3,0);assert.equal(at+2,words.length);
+  health();assert.match($('health').textContent,/^Rows 3 of/);
+  restart();assert.equal(log.n,0);
 
   for(let a=1;a<256;a++)assert.equal(MUL[a<<8|inv(a)],1);
   // A repair strip of a reserved scheme is refused, even as the first strip seen.

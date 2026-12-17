@@ -3,7 +3,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>PrismLink • Optical transfer</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#091419;color:#edfaf8;font:16px/1.5 system-ui}main{max-width:680px;margin:auto;padding:6vh 20px}h1{letter-spacing:-2px;font-size:40px;margin:12px 0}small,label,p{color:#adbec3}b{color:#77e4c4;letter-spacing:2px;font-size:12px}section{background:#122329;border:1px solid #2a4147;padding:20px;border-radius:20px;margin:18px 0}button,a,select,input::file-selector-button{background:#213940;color:white;border:none;font:inherit;border-radius:11px;padding:12px 16px;cursor:pointer;margin:5px 3px 5px 0}button.active,.go,a{color:#08251f;background:#74ebc3;font-weight:650}button:disabled{opacity:.45}input{max-width:100%;font-size:15px}progress{width:100%;accent-color:#74ebc3}output{display:block;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:10px 0}canvas,video{width:100%;display:block}#stage{position:fixed;inset:0;background:black;z-index:2}#stage canvas{height:calc(100% - 52px);object-fit:contain;image-rendering:pixelated}footer{height:52px;text-align:center;font-size:14px}footer button{padding:8px}#camera{max-height:55vh}a{display:inline-block;text-decoration:none}[hidden]{display:none!important}
+*{box-sizing:border-box}body{margin:0;background:#091419;color:#edfaf8;font:16px/1.5 system-ui}main{max-width:680px;margin:auto;padding:6vh 20px}h1{letter-spacing:-2px;font-size:40px;margin:12px 0}small,label,p{color:#adbec3}b{color:#77e4c4;letter-spacing:2px;font-size:12px}section{background:#122329;border:1px solid #2a4147;padding:20px;border-radius:20px;margin:18px 0}button,a,select,input::file-selector-button{background:#213940;color:white;border:none;font:inherit;border-radius:11px;padding:12px 16px;cursor:pointer;margin:5px 3px 5px 0}button.active,.go,a{color:#08251f;background:#74ebc3;font-weight:650}button:disabled{opacity:.45}input{max-width:100%;font-size:15px}progress{width:100%;accent-color:#74ebc3}output{display:block;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:10px 0}canvas,video{width:100%;display:block}#stage{position:fixed;inset:0;background:black;z-index:2}#stage canvas{height:calc(100% - 52px);object-fit:contain;image-rendering:pixelated}footer{height:52px;text-align:center;font-size:14px}footer button{padding:8px}#camera{max-height:55vh}#rows{height:8px;image-rendering:pixelated;border-radius:4px}a.quiet{background:#213940;color:white;font-weight:400}a{display:inline-block;text-decoration:none}[hidden]{display:none!important}
 @media(orientation:landscape) and (max-height:520px){main{padding:0 12px;max-width:none}body.live header,body.live p,body.live small,body.live #settings{display:none}body.live section{margin:0;padding:4px}body.live video{float:left;width:65%;max-height:95vh}body.live output{font-size:14px}}
 </style>
 <main><header><b>◩ &nbsp; OPTICAL TRANSFER &nbsp; / &nbsp; 01</b><h1>PrismLink</h1>
@@ -18,7 +18,7 @@
 <section id="receiver"><video id="camera" autoplay muted playsinline></video><b>IPHONE &nbsp; / &nbsp; CAMERA</b>
 <p>Use landscape. Center the display with all four green markers visible, one in each quadrant. Keep the phone steady.</p>
 <button class="go" id="scan">Start camera</button><button id="stop" hidden>Pause</button><button id="clear">Reset</button>
-<output id="message">Ready to scan</output><output id="status"></output><progress id="meter" max="1" value="0"></progress><output id="stats"></output><a hidden id="save">Save file</a></section>
+<output id="message">Ready to scan</output><output id="status"></output><progress id="meter" max="1" value="0"></progress><output id="stats"></output><canvas id="rows" width="12" height="1" hidden></canvas><output id="health"></output><a hidden id="save">Save file</a><a hidden class="quiet" id="savelog" download="prismlink-log.bin">Save diagnostics</a></section>
 <small>Local processing only. Keep this page open. Anyone who can see the display can capture the file.</small></main>
 <div id="stage" hidden><canvas id="screenData"></canvas><footer><span id="position"></span> <button id="pause">Pause</button> <button id="end">Stop</button></footer></div>
 <script>
@@ -66,20 +66,100 @@ function coefs(id,e,K){
  for(let t=-4;t<K;t++){x^=x<<13;x^=x>>>17;x^=x<<5;x>>>=0;if(t>=0)c[t]=1+x%255}
  return c
 }
-let g=grid(1),source,tag,blockCount,repairs=0,frame=0,pass=0,playing=false,stamp=0,rate=0,last=0;
+let g=grid(1),source,tag,blockCount,repairs=0,each=0,frameCount=0,order=null,planned=0,frame=0,pass=0,playing=false,stamp=0,rate=0,last=0;
 const cv=$('screenData'),ctx=cv.getContext('2d'), palette=[[16,16,16],[16,110,240],[240,110,16],[240,240,240]];
 function size(){
  g=grid(+$('mode').value);cv.width=g.W;cv.height=g.H;
  ctx.fillStyle='black';ctx.fillRect(0,0,g.W,g.H);
  ctx.fillStyle='#00ff00';
  for(let x of [0,g.W-g.m])for(let y of [0,g.H-g.m])ctx.fillRect(x,y,g.m,g.m);
- if(source){blockCount=Math.ceil(source.length/g.cap);repairs=Math.ceil(blockCount*+$('repair').value)}
+ if(source){
+  const share=+$('repair').value;blockCount=Math.ceil(source.length/g.cap);
+  const slots=(each=perGroup(blockCount,share))*groupsFor(blockCount);
+  frameCount=Math.ceil(slots/g.rows);repairs=share?slots-blockCount:0;order=null;
+  // Choose the strides now, while the page says Preparing, rather than on the first frame shown.
+  const G=groupsFor(blockCount);tune(G,g.rows,each,each-Math.ceil(blockCount/G))
+ }
 }
-// Slot j of a pass holds a source strip or, spread evenly between them, a repair strip. Passes rotate by
-// seven slots, and every pass sends new repairs.
-function slot(j,round){
- const L=blockCount+repairs,q=(j+round*7)%L,before=Math.floor(q*repairs/L);
- return Math.floor((q+1)*repairs/L)>before?((round*repairs+before)&0xffffff)+0x80000000:q-before
+// The order of strips on screen. A receiver reads a strip's number from its header, so the order is the
+// sender's choice alone. Every group gets n strips per pass: its sources, each once, and new repairs.
+// A pass is cut into n strata of G slots, one slot per group, so a group has one strip in every stratum
+// and a run of lost frames costs every group the same. Slots run frame by frame, R to a frame. The group's
+// strip number tau sits in slot q = tau·G + (g + tau·A + p·C) mod G, frame f = floor(q / R),
+// row (q + V·f + turn(floor(f / G))) mod R. Both shifts are the same for a whole frame, so each frame
+// still holds R different slots. With good strides A and V, a group's strips fall evenly over the rows and
+// over every rhythm of frames, so neither dead bands nor regularly dropped frames can take many of them.
+const gcd=(a,b)=>b?gcd(b,a%b):a,coprime=(n,x)=>{for(let d=0;d<=n;d++)for(const y of [x+d,x-d])if(y>0&&y<n&&gcd(y,n)===1)return y;return 1};
+// A row shift for each run of G frames, which is R strata. Within a run the rows stay evenly used; from run to run
+// the shifts are irregular, so a band that drifts in step with one run is out of step with the others.
+const turn=(b,R)=>(Math.imul(b+1,0x9e3779b1)>>>16)%R;
+const perGroup=(N,share)=>Math.ceil((N+Math.ceil(N*share))/groupsFor(N));
+// How exposed the strides A and V leave a group of n strips, of which it can spare `spare`. Lower is better.
+// For each fault, the most strips it takes from any group: any R/12 dead rows; every Pth frame, for P from
+// 2 to 40; and dead rows together with every 12th, 15th or 20th frame. A fault that a group could survive
+// costs the fourth power of its loss beyond half of what the group can spare, so the faults nearest that
+// limit count most and none is traded away for another. Heavier faults only count their excess, lightly.
+function exposure(G,R,n,A,V,spare){
+ const w=R/12,step=Math.max(1,Math.floor(G/128)),joint=[12,15,20],most=new Float64Array(44);
+ const rows=new Int32Array(R),left=new Int32Array(R),ph=new Int32Array(40),hit=new Int32Array(20*R),fr=new Int32Array(n),rw=new Int32Array(n);
+ const top=()=>{let sum=0;for(let i=0;i<w;i++){let at=0;for(let r=1;r<R;r++)if(left[r]>left[at])at=r;sum+=left[at];left[at]=-1}return sum};
+ for(let c=0;c<G;c+=step){
+  rows.fill(0);
+  for(let t=0;t<n;t++){const q=t*G+(c+t*A)%G,f=Math.floor(q/R),r=(q+V*f+turn(Math.floor(f/G),R))%R;fr[t]=f;rw[t]=r;rows[r]++}
+  left.set(rows);most[0]=Math.max(most[0],top());
+  for(let P=2;P<=40;P++){ph.fill(0,0,P);for(let t=0;t<n;t++)ph[fr[t]%P]++;for(let i=0;i<P;i++)if(ph[i]>most[P])most[P]=ph[i]}
+  joint.forEach((P,j)=>{
+   hit.fill(0,0,P*R);ph.fill(0,0,P);
+   for(let t=0;t<n;t++){hit[fr[t]%P*R+rw[t]]++;ph[fr[t]%P]++}
+   for(let i=0;i<P;i++){for(let r=0;r<R;r++)left[r]=rows[r]-hit[i*R+r];most[41+j]=Math.max(most[41+j],ph[i]+top())}
+  })
+ }
+ let score=0;
+ const cost=(loss,fair)=>{score+=fair<=spare?Math.max(0,loss-spare/2)**4:.01*(loss-fair)**4};
+ cost(most[0],n*w/R);
+ for(let P=2;P<=40;P++)cost(most[P],n/P);
+ joint.forEach((P,j)=>cost(most[41+j],n*(1/P+w/R-w/R/P)));
+ return score
+}
+// Strides for G groups of n strips on R rows: the best of a few dozen candidates, and up to two more that
+// are nearly as good. A near an irrational share of G spreads a group's strips evenly; V shifts rows from
+// frame to frame when G and R share factors. Passes take turns with the strides: an order this regular
+// has a few band drift speeds that line up with it, and no speed lines up with all of them.
+const tuned=new Map();
+function tune(G,R,n,spare){
+ const key=[G,R,n,spare].join();let picks=tuned.get(key);
+ if(picks)return picks;
+ const all=[],tried=new Set();
+ for(const x of [.618034,.381966,.4142136,.5857864,.7320508,.2679492,.3027756,.6972244])for(const d of [0,1,-1]){
+  const A=Math.min(Math.max(1,Math.round(G*x)+d),Math.max(1,G-1));
+  if(tried.has(A))continue;
+  tried.add(A);
+  // With nothing to spare, tune as if a fifth could be lost.
+  for(const V of [0,1,5,7])all.push({A,V,score:exposure(G,R,n,A,V,spare||n/5)})
+ }
+ all.sort((a,b)=>a.score-b.score);picks=[all[0]];
+ for(const c of all)if(picks.length<3&&c.score<=all[0].score*1.5+1&&picks.every(q=>q.A!==c.A&&q.V!==c.V))picks.push(c);
+ tuned.set(key,picks);return picks
+}
+// The strip in each slot of pass p, as frame × R + row. coded: spare slots hold repair strips, else repeats.
+function layout(N,n,R,p,coded){
+ const G=groupsFor(N),F=Math.ceil(n*G/R),picks=tune(G,R,n,n-Math.ceil(N/G)),{A,V}=picks[p%picks.length],C=Math.round(G*.381966),out=new Uint32Array(F*R),tail=new Uint8Array(R);
+ const least=Math.floor(N/G),most=Math.floor(16777216/G);
+ // Pass 0 shows a group's strips in order. Later passes renumber them, so a fault that repeats meets other strips.
+ const m=p?coprime(n,Math.round(n*(p*.6180339887%1))):1,shift=Math.round(p*n*.381966);
+ for(let gi=0;gi<G;gi++){
+  const K=groupSize(N,G,gi),r=n-K;
+  for(let t=0,src=0,j=0;t<n;t++){
+   // Spare strips are mixed evenly between the group's source strips.
+   const spare=Math.floor((t+1)*r/n)>Math.floor(t*r/n);
+   const id=!spare?gi+G*src++:coded?0x80000000+gi+G*((p*(n-least)+j++)%most):gi;
+   const tau=(m*t+shift)%n,q=tau*G+(gi+tau*A+p*C)%G,f=Math.floor(q/R),row=(q+V*f+turn(Math.floor(f/G),R))%R;
+   out[f*R+row]=id;if(f===F-1)tail[row]=1
+  }
+ }
+ // Slots left over in the last frame repeat the first frame.
+ for(let r=0;r<R;r++)if(!tail[r])out[(F-1)*R+r]=out[r];
+ return out
 }
 function encode(out,e){
  const groups=groupsFor(blockCount),gi=e%groups,K=groupSize(blockCount,groups,gi),c=coefs(tag,e,K),cap=g.cap;
@@ -87,9 +167,10 @@ function encode(out,e){
 }
 function render(f,round=0){
  const {w,h,len,cap,rows,m}=g,img=ctx.createImageData(w,h),p=img.data;
+ if(!order||planned!==round){order=layout(blockCount,each,rows,round,repairs>0);planned=round}
  const buf=bytes(len),v=new DataView(buf.buffer);let o=0;
  for(let r=0;r<rows;r++){
-  const k=slot(f*rows+r,round);
+  const k=order[f*rows+r];
   buf.fill(0);v.setUint32(0,tag);v.setUint32(4,source.length);v.setUint32(8,k);
   if(k<0x80000000)buf.set(source.subarray(k*cap,(k+1)*cap),12);else encode(buf.subarray(12,len-4),k-0x80000000);
   v.setUint32(len-4,crc(buf,len-4));
@@ -136,9 +217,8 @@ function tick(t){
  if(t>=stamp-1){
   if(stamp)rate=rate?rate*.9+100/(t-last):1000/(t-last);last=t;
   render(frame,pass);stamp=Math.max(stamp+period,t+period*.6);
-  let count=Math.ceil((blockCount+repairs)/g.rows);
-  $('position').textContent='Pass '+(pass+1)+' · '+(frame+1)+' / '+count+(rate?' · '+rate.toFixed(1)+' fps shown':'');
-  if(++frame>=count){frame=0;pass++}
+  $('position').textContent='Pass '+(pass+1)+' · '+(frame+1)+' / '+frameCount+(rate?' · '+rate.toFixed(1)+' fps shown':'');
+  if(++frame>=frameCount){frame=0;pass++}
  }
  requestAnimationFrame(tick)
 }
@@ -226,7 +306,7 @@ function read(p,W,T,G,accept){
    buf[q]=byte^((q*149+71)&255)
   }
   if(intact(buf,v)){
-   valid++;accept(v.getUint32(0),v.getUint32(4),v.getUint32(8),buf.subarray(12,len-4),v.getUint32(len-4),G)
+   valid++;accept(v.getUint32(0),v.getUint32(4),v.getUint32(8),buf.subarray(12,len-4),v.getUint32(len-4),G,r)
   }
  }
  return valid
@@ -244,6 +324,58 @@ let state=null,stream=null,epoch=0,tooBig=0;
 const video=$('camera'),scratch=document.createElement('canvas'),grab=scratch.getContext('2d',{willReadFrequently:true});
 const status=text=>{$('status').textContent=text};
 function report(err){$('status').textContent=$('info').textContent=String(err)}
+// Diagnostics: what every camera frame delivered, for tuning and for research. Each frame adds two words:
+// its time in ms, then status (0 no markers, 1 no strips, 2 strips) | ms spent reading it << 2 | camera frames
+// skipped before it << 10 | strips << 18. With strips, two more words mark the screen rows that were read,
+// row 0 at the top, and then comes each strip's number in row order. No file contents are kept.
+const log={words:new Uint32Array(65536),n:0,start:0,wall:0,full:false,shot:[],hits:new Float32Array(48),tries:0,camera:null};
+function record(result,ms,skipped){
+ const shot=log.shot,count=shot.length/2,now=performance.now();
+ if(!log.start){log.start=now;log.wall=Date.now()}
+ if(log.n+4+count>log.words.length){
+  // 16 MB holds about forty minutes of full frames.
+  if(log.words.length>=4<<20)log.full=true;
+  else{const more=new Uint32Array(log.words.length*2);more.set(log.words);log.words=more}
+ }
+ if(!log.full){
+  const w=log.words;let lo=0,hi=0;
+  w[log.n++]=now-log.start;w[log.n++]=(result<0?0:count?2:1)|Math.min(255,ms)<<2|Math.min(255,skipped)<<10|count<<18;
+  if(count){
+   for(let i=0;i<shot.length;i+=2)if(shot[i]<32)lo|=1<<shot[i];else hi|=1<<shot[i]-32;
+   w[log.n++]=lo;w[log.n++]=hi;
+   for(let i=1;i<shot.length;i+=2)w[log.n++]=shot[i]
+  }
+ }
+ if(count){
+  // How often each screen row has been read lately, weighted toward the last fifty frames.
+  log.tries=log.tries*.98+1;
+  for(let r=0;r<g.rows;r++)log.hits[r]*=.98;
+  for(let i=0;i<shot.length;i+=2)log.hits[shot[i]]++;
+  $('savelog').hidden=false
+ }
+ shot.length=0
+}
+// A bar of the screen's strip rows, top row at the left, and a hint when some rows lag far behind the rest.
+function health(){
+ const R=g.rows,bar=$('rows'),c=bar.getContext('2d'),weak=[];
+ if(!log.tries)return;
+ const mid=[...log.hits.subarray(0,R)].sort((a,b)=>a-b)[R>>1];
+ bar.width=R;bar.hidden=false;
+ for(let r=0;r<R;r++){
+  const x=log.hits[r];c.fillStyle=x>.8*mid?'#74ebc3':x>.4*mid?'#e4c477':'#e47777';c.fillRect(r,0,1,1);
+  if(x<=.4*mid)weak.push(r+1)
+ }
+ // Runs of weak rows, as 30–33.
+ const runs=weak.filter((r,i)=>r-1!==weak[i-1]).map(a=>{let b=a;while(weak.includes(b+1))b++;return b>a?a+'–'+b:a});
+ $('health').textContent=weak.length&&weak.length<R/2?'Rows '+runs.join(', ')+' of '+R+', counted from the top, are rarely read. Check for glare or a cut-off edge there.':''
+}
+function logFile(){
+ const s=state,head=new TextEncoder().encode(JSON.stringify({format:'prismlink-log 1',agent:navigator.userAgent,time:new Date(log.wall).toISOString(),
+  camera:log.camera,grid:g.s,rows:g.rows,total:s?.total,strips:s?.blocks,groups:s?.groups,id:s?.id,done:!!s?.done,mismatch:!!s?.mismatch,
+  read:s?.count-s?.rebuilt,rebuilt:s?.rebuilt,truncated:log.full}));
+ return new Blob([new Uint32Array([0x474c5250,head.length]),head,bytes((4-head.length%4)%4),log.words.subarray(0,log.n)],{type:'application/octet-stream'})
+}
+$('savelog').onclick=()=>{const a=$('savelog');if(a.href)URL.revokeObjectURL(a.href);a.href=URL.createObjectURL(logFile())};
 function halt(){
  epoch++;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;awake(false);
  document.body.classList.remove('live');$('stop').hidden=true;$('scan').hidden=false
@@ -251,6 +383,7 @@ function halt(){
 function reset(){
  halt();state=null;tooBig=0;$('mode').disabled=false;$('scan').disabled=false;
  $('meter').value=0;$('stats').textContent='';$('message').textContent='Ready to scan';status('');
+ log.n=log.start=log.tries=0;log.full=false;log.hits.fill(0);log.shot.length=0;$('rows').hidden=$('savelog').hidden=true;$('health').textContent='';
  if(!$('save').hidden)URL.revokeObjectURL($('save').href);$('save').hidden=true
 }
 function progress(s){
@@ -284,7 +417,7 @@ async function verify(s){
  }catch(err){report(err)} // For example, no memory to copy a large file for hashing.
  finally{s.checking=false}
 }
-function accept(id,total,k,part,sum,G=g){
+function accept(id,total,k,part,sum,G=g,row=-1){
  const blocks=Math.ceil(total/G.cap),repair=k>=0x80000000;
  // Repair strips carry 0x80 in the top byte; other values there are reserved for later schemes.
  if(total<160||total>limit+160||(repair?k>>>24!==0x80:k>=blocks)||total===tooBig)return;
@@ -308,6 +441,7 @@ function accept(id,total,k,part,sum,G=g){
  }
  if(s.foreign>=3*G.rows)status('Receiving on the '+names[G.s]+' grid.');
  s.foreign=0;
+ if(row>=0)log.shot.push(row,k);
  if(repair)return store(s,k-0x80000000,part);
  const seen=s.hits[k];
  if(seen&&s.sums[k]===sum){
@@ -387,7 +521,8 @@ function solve(s,gi){
  s.known[gi]=K;s.rep[gi]=null;s.rebuilt+=m;
  if(s.count===s.blocks)verify(s)
 }
-function capture(token){
+let presented=0;
+function capture(token,meta){
  if(token!==epoch)return;
  try{
   if(video.readyState>=2){
@@ -396,13 +531,14 @@ function capture(token){
    grab.drawImage(video,0,0);
    const result=scan(grab.getImageData(0,0,w,h).data,w,h);
    // Readback plus decoding time. Near or above the camera's frame interval, frames are being skipped.
-   const ms=Math.round(performance.now()-t0);
+   const ms=Math.round(performance.now()-t0),shown=meta?.presentedFrames||0;
+   record(result,ms,shown&&presented?Math.max(0,shown-presented-1):0);presented=shown;health();
    if(state)progress(state);
    if(token===epoch)$('message').textContent=(result<0?'Show all four green squares':result===0?'No readable strips: check focus, glare and distance':result+' / '+g.rows+' strips valid · '+w+' × '+h)+' · '+ms+' ms'
   }
  }catch(err){report(err)} // One bad frame must not end the scan.
  if(token!==epoch)return;
- const next=()=>capture(token);
+ const next=(now,meta)=>capture(token,meta);
  if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(next);else requestAnimationFrame(next)
 }
 $('scan').onclick=async()=>{
@@ -411,7 +547,8 @@ $('scan').onclick=async()=>{
   if(!navigator.mediaDevices)throw Error('Open in Safari over HTTPS for camera access.');
   const media=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:g.w>=640?3840:1920},height:{ideal:g.w>=640?2160:1080},frameRate:{ideal:60}}});
   if(token!==epoch){media.getTracks().forEach(t=>t.stop());return}
-  stream=media;video.srcObject=stream;
+  stream=media;video.srcObject=stream;presented=0;
+  const {width,height,frameRate}=media.getVideoTracks()[0]?.getSettings?.()||{};log.camera={width,height,frameRate};
   // The camera ends when the phone locks or another app takes it. Received strips are kept.
   media.getVideoTracks()[0]?.addEventListener('ended',()=>{
    if(stream===media){halt();$('message').textContent='Camera stopped. Tap Start camera to continue. Progress is kept.'}
