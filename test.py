@@ -19,16 +19,19 @@ with sync_playwright() as p:
           function send(i,r){
             render(i,r);cx.imageSmoothingEnabled=false;
             cx.drawImage(cv,30,30,W-60,H-60);
-            let data=cx.getImageData(0,0,W,H).data;
+            let data=cx.getImageData(0,0,W,H).data,[k,o]=i%2?[.4,6]:[.8,15];
+            // Odd frames are dim enough that a fixed threshold of 128 reads nothing.
             for(let j=0;j<data.length;j+=4){
-              data[j]=data[j]*.8+15;data[j+2]=data[j+2]*.85+20
+              data[j]=data[j]*k+o;data[j+2]=data[j+2]*(k+.05)+o+5
             }
-            return decode(data,W,H,accept)
+            let valid=decode(data,W,H,accept);
+            if(valid!==g.rows)throw Error('frame '+i+': '+valid+' of '+g.rows+' strips');
+            return valid
           }
           let record=bytes(g.len),v=new DataView(record.buffer);
-          v.setUint32(g.len-4,crc(record,g.len-4));record[7]^=16;
-          if(!repair(record,v)||record[7])throw Error('single bit repair');
-          record[2]^=3;if(repair(record,v))throw Error('bad CRC accepted');
+          v.setUint32(g.len-4,crc(record,g.len-4));
+          if(!intact(record,v))throw Error('clean strip rejected');
+          record[7]^=16;if(intact(record,v))throw Error('flipped bit accepted');
           let count=Math.ceil(blockCount/g.rows);
           for(let i=count-1;i>=0;i--)if(i%7)send(i,0);
           if(state.count===blockCount)throw Error('unexpected completion');

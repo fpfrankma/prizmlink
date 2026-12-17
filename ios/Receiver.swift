@@ -34,6 +34,17 @@ final class Reader: UIViewController, WKUIDelegate, WKNavigationDelegate, WKDown
         web.loadFileURL(file, allowingReadAccessTo: file)
     }
 
+    // Long transfers outlast auto-lock, and locking the phone stops the camera.
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {

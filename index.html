@@ -9,7 +9,7 @@
 <main><header><b>◩ &nbsp; OPTICAL TRANSFER &nbsp; / &nbsp; 01</b><h1>PrismLink</h1>
 <button id="tx">Send</button><button id="rx">Receive</button></header>
 <div id="settings"><label>Grid <select id="mode"><option value="1">Safe · 160</option><option value="2">Balanced · 320</option><option value="4">Experimental · 640</option></select></label></div>
-<section id="sender"><b>MAC &nbsp; / &nbsp; SOURCE</b><p>Choose a file up to 200 MiB or generate a 2 MB test. Match the grid on both devices.</p>
+<section id="sender"><b>MAC &nbsp; / &nbsp; SOURCE</b><p>Choose a file up to 200 MiB or generate a 2 MB test. The phone detects the grid.</p>
 <input id="pick" type="file"><br><button id="sample">Generate test</button>
 <label>Frames/s <select id="fps"><option>10</option><option selected>20</option><option>30</option><option>45</option><option>60</option></select></label>
 <output id="info">No file selected</output><button class="go" id="play" disabled>Start display</button>
@@ -17,7 +17,7 @@
 <section id="receiver"><video id="camera" autoplay muted playsinline></video><b>IPHONE &nbsp; / &nbsp; CAMERA</b>
 <p>Use landscape. Center the display with all four green markers visible, one in each quadrant. Keep the phone steady.</p>
 <button class="go" id="scan">Start camera</button><button id="stop" hidden>Pause</button><button id="clear">Reset</button>
-<output id="message">Ready to scan</output><progress id="meter" max="1" value="0"></progress><output id="stats"></output><a hidden id="save">Save file</a></section>
+<output id="message">Ready to scan</output><output id="status"></output><progress id="meter" max="1" value="0"></progress><output id="stats"></output><a hidden id="save">Save file</a></section>
 <small>Local processing only. Keep this page open. Anyone who can see the display can capture the file.</small></main>
 <div id="stage" hidden><canvas id="screenData"></canvas><footer><span id="position"></span> <button id="pause">Pause</button> <button id="end">Stop</button></footer></div>
 <script>
@@ -29,13 +29,19 @@ const crcTable=Uint32Array.from({length:256},(_,i)=>{
 function crc(a,n=a.length){
  let c=-1;for(let i=0;i<n;i++)c=crcTable[(c^a[i])&255]^(c>>>8);return (~c)>>>0
 }
-const digest=async a=>new Uint8Array(await crypto.subtle.digest('SHA-256',a));
+// Strips must match their CRC-32 exactly. Repairing single bits let about 1 in 400,000 damaged strips through.
+const intact=(buf,v)=>crc(buf,buf.length-4)===v.getUint32(buf.length-4);
+const digest=async a=>{
+ if(!crypto.subtle)throw Error('Open this page over HTTPS or as a local file. The browser blocks SHA-256 here.');
+ return new Uint8Array(await crypto.subtle.digest('SHA-256',a))
+};
 const hex=a=>Array.from(a,b=>b.toString(16).padStart(2,'0')).join('');
 // Rows form independent records. A refresh crossing one row need not spoil other rows.
 function grid(s){
  let w=160*s,h=96*s,len=w*8/4;
- return {w,h,len,cap:len-16,rows:h/8,m:8*s,W:w+16*s,H:h+16*s}
+ return {s,w,h,len,cap:len-16,rows:h/8,m:8*s,W:w+16*s,H:h+16*s}
 }
+const names={1:'Safe',2:'Balanced',4:'Experimental'};
 let g=grid(1),source,tag,blockCount,frame=0,pass=0,playing=false,stamp=0;
 const cv=$('screenData'),ctx=cv.getContext('2d'), palette=[[16,16,16],[16,110,240],[240,110,16],[240,240,240]];
 function size(){
@@ -61,6 +67,16 @@ function render(f,round=0){
   }
  }
  ctx.putImageData(img,m,m)
+}
+// Keep the screen awake while sending or scanning. Browsers drop the lock when the page is hidden, so it is renewed on return.
+let lock=null,wanted=false;
+async function awake(on){
+ wanted=on;
+ if(!on){const l=lock;lock=null;try{await (await l)?.release()}catch{}return}
+ if(lock||document.hidden||!navigator.wakeLock)return;
+ const p=lock=navigator.wakeLock.request('screen').catch(()=>null),l=await p;
+ if(lock!==p||!l){l?.release().catch(()=>{});if(lock===p)lock=null;return}
+ l.addEventListener('release',()=>{if(lock===p)lock=null})
 }
 let job=0;
 async function prepare(file){
@@ -92,32 +108,55 @@ function tick(t){
 }
 $('play').onclick=()=>{
  $('stage').hidden=false;$('stage').requestFullscreen?.().catch(()=>{});
- frame=pass=stamp=0;playing=true;$('pause').textContent='Pause';requestAnimationFrame(tick)
+ frame=pass=stamp=0;playing=true;$('pause').textContent='Pause';awake(true);requestAnimationFrame(tick)
 };
 $('pause').onclick=()=>{playing=!playing;$('pause').textContent=playing?'Pause':'Resume';if(playing)requestAnimationFrame(tick)};
-$('end').onclick=()=>{playing=false;$('stage').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
+$('end').onclick=()=>{playing=false;awake(false);$('stage').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
 document.onkeydown=e=>{if(e.key==='Escape')$('end').click()};
 // Locate the four green squares, then map data-cell centers into the camera image.
 function markers(p,W,H){
- let found=[null,null,null,null],stride=Math.max(1,Math.floor(W/800));
+ let squares=[],stride=Math.max(1,Math.floor(W/800));
  function green(x,y){
   let i=(y*W+x)*4;
   return p[i+1]>95&&p[i+1]>p[i]+56&&p[i+1]>p[i+2]+56
  }
- for(let y=0;y<H;y+=stride)for(let x=0;x<W;x+=stride){
-  if(!green(x,y))continue;
-  let l=x;while(x<W&&green(x,y))x+=stride;
-  let span=x-l;if(span<W/65||span>W/12)continue;
-  let cx=Math.floor((l+x-stride)/2),q=(cx>W/2?1:0)+(y>H/2?2:0);
-  if(found[q]&&found[q].span>=span)continue;
+ // Green extent through (x,y), along a row or a column.
+ function run(x,y,row){
+  let a=row?x:y,b=a;
+  if(row){while(a>0&&green(a-1,y))a--;while(b+1<W&&green(b+1,y))b++}
+  else{while(a>0&&green(x,a-1))a--;while(b+1<H&&green(x,b+1))b++}
+  return b-a+1
+ }
+ const near=(n,full)=>n>=full*.7&&n<=full*1.3;
+ // Measure the green blob met at (cx,y). A marker is a filled square: the rows and columns a quarter in
+ // from its center span it too. Random white data cells almost never fill a marker-sized square.
+ function square(cx,y){
+  for(const s of squares)if(Math.abs(s.x-cx)<s.span/2&&Math.abs(s.y-y)<s.span/2)return;
   let top=y,bot=y;
   while(top>0&&green(cx,top-1))top--;
   while(bot+1<H&&green(cx,bot+1))bot++;
-  if(bot-top<span*.55||bot-top>span*1.6)continue;
   let cy=Math.round((top+bot)/2),a=cx,b=cx;
   while(a>0&&green(a-1,cy))a--;while(b+1<W&&green(b+1,cy))b++;
-  found[q]={x:(a+b+1)/2,y:(top+bot+1)/2,span}
+  let w=b-a+1,h=bot-top+1,mx=Math.round((a+b)/2);
+  if(w<W/65||w>W/12||h<w*.55||h>w*1.6)return;
+  for(const d of [-1,1])if(!near(run(mx,Math.round(cy+d*h/4),true),w)||!near(run(Math.round(mx+d*w/4),cy,false),h))return;
+  squares.push({x:(a+b+1)/2,y:(top+bot+1)/2,span:w})
  }
+ // Keep this loop free of closures: it runs for every sampled pixel.
+ for(let y=0;y<H;y+=stride)for(let x=0;x<W;x+=stride){
+  if(!green(x,y))continue;
+  let l=x;while(x<W&&green(x,y))x+=stride;
+  let span=x-l;if(span>=W/65&&span<=W/12)square(Math.floor((l+x-stride)/2),y)
+ }
+ // Under a green cast, white data cells can form a marker-sized square. Markers lie outside all data,
+ // so each quadrant takes its outermost square of nearly full size.
+ const found=[0,1,2,3].map(q=>{
+  const sx=q&1?1:-1,sy=q&2?1:-1,list=squares.filter(s=>(s.x>W/2?1:0)+(s.y>H/2?2:0)===q);
+  const big=Math.max(0,...list.map(s=>s.span));
+  let best=null;
+  for(const s of list)if(s.span>=big*.7&&(!best||sx*s.x+sy*s.y>sx*best.x+sy*best.y))best=s;
+  return best
+ });
  return found.every(Boolean)?found:null
 }
 function transform([a,b,c,d]){
@@ -126,106 +165,161 @@ function transform([a,b,c,d]){
  let u=(sx*ey-ex*sy)/det,v=(dx*sy-sx*dy)/det;
  return [b.x-a.x+u*b.x,c.x-a.x+v*c.x,a.x,b.y-a.y+u*b.y,c.y-a.y+v*c.y,a.y,u,v]
 }
-const fixes=new Map();
-function repair(buf,v){
- let n=buf.length-4,delta=(crc(buf,n)^v.getUint32(n))>>>0;
- if(!delta)return true;
- // CRC linearity gives the position of a single flipped bit.
- if(!fixes.has(n)){
-  let table=new Map();
-  for(let j=0;j<8;j++){
-   let s=crcTable[1<<j];
-   for(let i=n-1;i>=0;i--){table.set(s,8*i+j);s=(crcTable[s&255]^(s>>>8))>>>0}
-   table.set((1<<(j+24))>>>0,8*n+j);table.set(1<<j,8*(n+3)+j);
-   table.set(1<<(j+8),8*(n+2)+j);table.set(1<<(j+16),8*(n+1)+j)
-  }
-  fixes.set(n,table)
- }
- let bit=fixes.get(n).get(delta);if(bit===undefined)return false;
- buf[bit>>3]^=1<<(bit&7);return crc(buf,n)===v.getUint32(n)
-}
-function decode(p,W,H,accept){
- let pts=markers(p,W,H);if(!pts)return -1;
- let [a,b,c,d,e,f,h,i]=transform(pts),{w,rows,len,m}=g;
- let buf=bytes(len),v=new DataView(buf.buffer),valid=0;
+function locate(p,W,H){const pts=markers(p,W,H);return pts&&transform(pts)}
+// Read every strip of grid G through transform T. Each intact strip goes to accept.
+function read(p,W,T,G,accept){
+ const [a,b,c,d,e,f,h,i]=T,{w,rows,len,m}=G,n=w*8;
+ const buf=bytes(len),v=new DataView(buf.buffer),red=bytes(n),blue=bytes(n);
+ let valid=0;
  for(let r=0;r<rows;r++){
-  let o=0;
+  let o=0,sr=0,sb=0;
   for(let y=r*8;y<r*8+8;y++){
-   let t=(y+.5+m/2)/(g.h+m);
-   for(let x=0;x<w;x+=4){
-    let byte=0;
-    for(let j=0;j<4;j++){
-     let s=(x+j+.5+m/2)/(w+m),z=1/(1+h*s+i*t);
-     let X=Math.floor((a*s+b*t+c)*z),Y=Math.floor((d*s+e*t+f)*z),k=(Y*W+X)*4;
-     byte|=((p[k]>128?2:0)|(p[k+2]>128?1:0))<<(2*j)
-    }
-    buf[o]=byte^((o*149+71)&255);o++
+   const t=(y+.5+m/2)/(G.h+m);
+   for(let x=0;x<w;x++,o++){
+    const s=(x+.5+m/2)/(w+m),z=1/(1+h*s+i*t);
+    const k=(Math.floor((d*s+e*t+f)*z)*W+Math.floor((a*s+b*t+c)*z))*4;
+    red[o]=p[k]??0;blue[o]=p[k+2]??0;sr+=red[o];sb+=blue[o]
    }
   }
-  if(repair(buf,v)){
-   valid++;accept(v.getUint32(0),v.getUint32(4),v.getUint32(8),buf.subarray(12,len-4))
+  // Whitening keeps dark and bright cells balanced, so a strip's mean level separates them under any exposure.
+  const tr=sr/n,tb=sb/n;
+  for(let q=0,o=0;q<len;q++){
+   let byte=0;
+   for(let j=0;j<8;j+=2,o++)byte|=((red[o]>tr?2:0)|(blue[o]>tb?1:0))<<j;
+   buf[q]=byte^((q*149+71)&255)
+  }
+  if(intact(buf,v)){
+   valid++;accept(v.getUint32(0),v.getUint32(4),v.getUint32(8),buf.subarray(12,len-4),v.getUint32(len-4),G)
   }
  }
  return valid
 }
-let state=null,stream=null,epoch=0;
+function decode(p,W,H,accept,G=g){const T=locate(p,W,H);return T?read(p,W,T,G,accept):-1}
+// Until a transfer starts, also try one other grid per frame, so the phone need not match the Mac's setting.
+let probe=0;
+function scan(p,W,H){
+ const T=locate(p,W,H);if(!T)return -1;
+ let found=read(p,W,T,g,accept);
+ if(!found&&!state)found=read(p,W,T,grid([1,2,4].filter(s=>s!==g.s)[probe++%2]),accept);
+ return found
+}
+let state=null,stream=null,epoch=0,tooBig=0;
 const video=$('camera'),scratch=document.createElement('canvas'),grab=scratch.getContext('2d',{willReadFrequently:true});
-function report(err){$('message').textContent=String(err);$('info').textContent=String(err)}
+const status=text=>{$('status').textContent=text};
+function report(err){$('status').textContent=$('info').textContent=String(err)}
 function halt(){
- epoch++;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;
+ epoch++;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;awake(false);
  document.body.classList.remove('live');$('stop').hidden=true;$('scan').hidden=false
 }
 function reset(){
- halt();state=null;$('mode').disabled=false;$('scan').disabled=false;
- $('meter').value=0;$('stats').textContent='';$('message').textContent='Ready to scan';
+ halt();state=null;tooBig=0;$('mode').disabled=false;$('scan').disabled=false;
+ $('meter').value=0;$('stats').textContent='';$('message').textContent='Ready to scan';status('');
  if(!$('save').hidden)URL.revokeObjectURL($('save').href);$('save').hidden=true
 }
-async function finish(s){
- halt();$('scan').disabled=true;$('message').textContent='Checking SHA-256…';
- let body=s.data.subarray(160),hash=await digest(body);if(s!==state)return;
- if(hex(hash)!==hex(s.data.subarray(0,32))){$('message').textContent='Hash mismatch. Reset and retry.';return}
- let name=new TextDecoder().decode(s.data.subarray(32,160)).split('\0')[0].replace(/[^a-zA-Z0-9._ -]/g,'_');
- $('save').download=name||'received.bin';$('save').href=URL.createObjectURL(new Blob([body],{type:'application/octet-stream'}));
- $('save').hidden=false;$('message').textContent='Verified · '+name+' · '+hex(hash)
+function progress(s){
+ $('meter').value=s.received/s.total;
+ $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.blocks+' strips'+(s.mismatch?' · '+s.confirmed+' read twice':'')
 }
-function accept(id,total,k,part){
- if(total<160||total>limit+160||k>=Math.ceil(total/g.cap))return;
- if(!state){
-  state={id,data:bytes(total),seen:bytes(Math.ceil(total/g.cap)),count:0,start:performance.now(),received:0};
-  $('mode').disabled=true
+function done(s,hash){
+ s.done=true;halt();$('scan').disabled=true;
+ const name=new TextDecoder().decode(s.data.subarray(32,160)).split('\0')[0].replace(/[^a-zA-Z0-9._ -]/g,'_').replace(/^[. ]+/,'');
+ $('save').download=name||'received.bin';$('save').href=URL.createObjectURL(new Blob([s.data.subarray(160)],{type:'application/octet-stream'}));
+ $('save').hidden=false;progress(s);$('message').textContent='Verified · '+name+' · '+hex(hash);
+ status(s.mismatch?'A misread strip was found and replaced.':'')
+}
+// Hash the whole file. On a mismatch keep scanning: verify runs again whenever a strip is replaced.
+async function verify(s){
+ if(s.checking)return; // The running check rereads s.gen and s.confirmed when its hash is ready.
+ s.checking=true;
+ try{
+  for(;;){
+   const gen=s.gen;
+   status(s.mismatch?'Rechecking SHA-256…':'Checking SHA-256…');
+   const hash=await digest(s.data.subarray(160)); // digest copies its input, so later strips cannot change what is hashed.
+   if(s!==state)return;
+   if(s.gen!==gen)continue;
+   if(hex(hash)===hex(s.data.subarray(0,32)))return done(s,hash);
+   s.mismatch=true;
+   if(s.confirmed===s.blocks){halt();status('SHA-256 still fails with every strip read twice. Reset and retry.');return}
+   status('SHA-256 mismatch: a strip was misread. Keep the sender running while strips are re-read to replace it.');
+   return
+  }
+ }catch(err){report(err)} // For example, no memory to copy a large file for hashing.
+ finally{s.checking=false}
+}
+function accept(id,total,k,part,sum,G=g){
+ const blocks=Math.ceil(total/G.cap);
+ if(total<160||total>limit+160||k>=blocks||total===tooBig)return;
+ // Strip 0 opens with the file's SHA-256, whose first four bytes are the transfer ID.
+ if(k===0&&new DataView(part.buffer,part.byteOffset,4).getUint32(0)!==id)return;
+ let s=state;
+ if(!s){
+  try{s={id,total,blocks,data:bytes(total),sums:new Uint32Array(blocks),hits:bytes(blocks)}}
+  catch{tooBig=total;report('This device could not reserve memory for a '+(total-160).toLocaleString()+'-byte file.');return}
+  Object.assign(s,{count:0,confirmed:0,received:0,gen:0,foreign:0,checking:false,mismatch:false,done:false,start:performance.now()});
+  state=s;
+  if(G!==g){$('mode').value=G.s;size()}
+  $('mode').disabled=true;status('Receiving on the '+names[G.s]+' grid.')
  }
- let s=state;if(id!==s.id||total!==s.data.length||s.seen[k])return;
- let pos=k*g.cap,n=Math.min(total-pos,g.cap);s.data.set(part.subarray(0,n),pos);s.seen[k]=1;s.count++;s.received+=n;
- if(s.count===s.seen.length)finish(s).catch(report)
+ if(s.done)return;
+ if(id!==s.id||total!==s.total){
+  if(++s.foreign===3*G.rows)status('A different file is on screen. Tap Reset to receive it.');
+  return
+ }
+ if(s.foreign>=3*G.rows)status('Receiving on the '+names[G.s]+' grid.');
+ s.foreign=0;
+ const seen=s.hits[k];
+ if(seen&&s.sums[k]===sum){
+  // A second identical read confirms a strip. After that a disagreeing read cannot replace it.
+  if(seen<255)s.hits[k]=seen+1;
+  if(seen===1&&++s.confirmed===s.blocks&&s.mismatch)verify(s);
+  return
+ }
+ if(seen>1)return;
+ // A first read, or one that disagrees with a single earlier read: the newest wins until two reads agree.
+ const pos=k*G.cap,n=Math.min(total-pos,G.cap);
+ s.data.set(part.subarray(0,n),pos);s.sums[k]=sum;s.gen++;
+ if(!seen){s.hits[k]=1;s.count++;s.received+=n}
+ if(s.count===s.blocks)verify(s)
 }
 function capture(token){
  if(token!==epoch)return;
- if(video.readyState>=2){
-  let w=video.videoWidth,h=video.videoHeight;
-  if(scratch.width!==w||scratch.height!==h){scratch.width=w;scratch.height=h}
-  grab.drawImage(video,0,0);let result=decode(grab.getImageData(0,0,w,h).data,w,h,accept);
-  if(state){
-   let s=state;$('meter').value=s.received/s.data.length;
-   $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.seen.length+' strips'
+ try{
+  if(video.readyState>=2){
+   const w=video.videoWidth,h=video.videoHeight;
+   if(scratch.width!==w||scratch.height!==h){scratch.width=w;scratch.height=h}
+   grab.drawImage(video,0,0);
+   const result=scan(grab.getImageData(0,0,w,h).data,w,h);
+   if(state)progress(state);
+   if(token===epoch)$('message').textContent=result<0?'Show all four green squares':result===0?'No readable strips: check focus, glare and distance':result+' / '+g.rows+' strips valid · '+w+' × '+h
   }
-  if(token!==epoch)return;
-  $('message').textContent=result<0?'Show all four green squares':result===0?'Check grid, focus and lighting':result+' / '+g.rows+' strips valid · '+w+' × '+h
- }
- let next=()=>capture(token);
+ }catch(err){report(err)} // One bad frame must not end the scan.
+ if(token!==epoch)return;
+ const next=()=>capture(token);
  if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(next);else requestAnimationFrame(next)
 }
 $('scan').onclick=async()=>{
- let token=++epoch;
+ const token=++epoch;
  try{
   if(!navigator.mediaDevices)throw Error('Open in Safari over HTTPS for camera access.');
-  let media=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:g.w>=640?3840:1920},height:{ideal:g.w>=640?2160:1080},frameRate:{ideal:60}}});
+  const media=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:g.w>=640?3840:1920},height:{ideal:g.w>=640?2160:1080},frameRate:{ideal:60}}});
   if(token!==epoch){media.getTracks().forEach(t=>t.stop());return}
-  stream=media;video.srcObject=stream;await video.play();if(token!==epoch)return;
-  $('scan').hidden=true;$('stop').hidden=false;document.body.classList.add('live');capture(token)
+  stream=media;video.srcObject=stream;
+  // The camera ends when the phone locks or another app takes it. Received strips are kept.
+  media.getVideoTracks()[0]?.addEventListener('ended',()=>{
+   if(stream===media){halt();$('message').textContent='Camera stopped. Tap Start camera to continue. Progress is kept.'}
+  });
+  await video.play();if(token!==epoch)return;
+  $('scan').hidden=true;$('stop').hidden=false;document.body.classList.add('live');awake(true);capture(token)
  }catch(err){halt();report(err)}
 };
 $('clear').onclick=reset;$('stop').onclick=halt;
 $('mode').onchange=size;
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)return;
+ if(wanted)awake(true);
+ if(stream&&video.paused)video.play().catch(()=>{})
+});
 function view(rx){
  if(!rx)halt();
  $('receiver').hidden=!rx;$('sender').hidden=rx;
