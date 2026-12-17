@@ -12,6 +12,7 @@
 <section id="sender"><b>MAC &nbsp; / &nbsp; SOURCE</b><p>Choose a file up to 200 MiB or generate a 2 MB test. The phone detects the grid.</p>
 <input id="pick" type="file"><br><button id="sample">Generate test</button>
 <label>Frames/s <select id="fps"><option>10</option><option selected>20</option><option>30</option><option>45</option><option>60</option></select></label>
+<label>Repair <select id="repair"><option value="0">Off</option><option value="0.25" selected>25%</option><option value="0.5">50%</option><option value="1">100%</option></select></label>
 <output id="info">No file selected</output><button class="go" id="play" disabled>Start display</button>
 <p>Rapidly changing patterns. Avoid use if sensitive to flashing images.</p></section>
 <section id="receiver"><video id="camera" autoplay muted playsinline></video><b>IPHONE &nbsp; / &nbsp; CAMERA</b>
@@ -42,22 +43,56 @@ function grid(s){
  return {s,w,h,len,cap:len-16,rows:h/8,m:8*s,W:w+16*s,H:h+16*s}
 }
 const names={1:'Safe',2:'Balanced',4:'Experimental'};
-let g=grid(1),source,tag,blockCount,frame=0,pass=0,playing=false,stamp=0;
+// Repair strips. Strip i belongs to group i mod groups, about 128 strips per group, so a lost frame costs
+// each group little. A repair strip holds a random GF(256) combination of one group's strips, and any
+// 128 or so strips of a group, sources and repairs alike, rebuild the group. Its third header field is
+// 0x80000000 + its 24-bit number; older receivers reject such strips as out of range.
+const EXP=bytes(512),LOG=bytes(256),MUL=bytes(65536);
+for(let i=0,x=1;i<255;i++){EXP[i]=EXP[i+255]=x;LOG[x]=i;x=(x<<1)^(x&128?0x11d:0)}
+for(let a=1;a<256;a++)for(let b=1;b<256;b++)MUL[a<<8|b]=EXP[LOG[a]+LOG[b]];
+const inv=a=>EXP[255-LOG[a]];
+// dst ^= c × src over their common length. Adding and subtracting are the same in GF(256).
+// Indexing MUL directly runs about twice as fast as taking a row view per call.
+function addMul(dst,src,c){
+ if(!c)return;
+ const n=Math.min(dst.length,src.length),o=c<<8;
+ for(let i=0;i<n;i++)dst[i]^=MUL[o|src[i]]
+}
+function scale(a,c){const o=c<<8;for(let i=0;i<a.length;i++)a[i]=MUL[o|a[i]]}
+const groupsFor=n=>Math.ceil(n/128),groupSize=(n,groups,gi)=>Math.floor((n-1-gi)/groups)+1;
+// Nonzero coefficients of repair e from xorshift32, seeded by the transfer ID and e.
+function coefs(id,e,K){
+ const c=bytes(K);let x=(id^Math.imul(e+1,0x9e3779b1))>>>0||1;
+ for(let t=-4;t<K;t++){x^=x<<13;x^=x>>>17;x^=x<<5;x>>>=0;if(t>=0)c[t]=1+x%255}
+ return c
+}
+let g=grid(1),source,tag,blockCount,repairs=0,frame=0,pass=0,playing=false,stamp=0,rate=0,last=0;
 const cv=$('screenData'),ctx=cv.getContext('2d'), palette=[[16,16,16],[16,110,240],[240,110,16],[240,240,240]];
 function size(){
  g=grid(+$('mode').value);cv.width=g.W;cv.height=g.H;
  ctx.fillStyle='black';ctx.fillRect(0,0,g.W,g.H);
  ctx.fillStyle='#00ff00';
  for(let x of [0,g.W-g.m])for(let y of [0,g.H-g.m])ctx.fillRect(x,y,g.m,g.m);
- if(source)blockCount=Math.ceil(source.length/g.cap)
+ if(source){blockCount=Math.ceil(source.length/g.cap);repairs=Math.ceil(blockCount*+$('repair').value)}
+}
+// Slot j of a pass holds a source strip or, spread evenly between them, a repair strip. Passes rotate by
+// seven slots, and every pass sends new repairs.
+function slot(j,round){
+ const L=blockCount+repairs,q=(j+round*7)%L,before=Math.floor(q*repairs/L);
+ return Math.floor((q+1)*repairs/L)>before?((round*repairs+before)&0xffffff)+0x80000000:q-before
+}
+function encode(out,e){
+ const groups=groupsFor(blockCount),gi=e%groups,K=groupSize(blockCount,groups,gi),c=coefs(tag,e,K),cap=g.cap;
+ for(let t=0;t<K;t++){const i=gi+t*groups;addMul(out,source.subarray(i*cap,(i+1)*cap),c[t])}
 }
 function render(f,round=0){
  const {w,h,len,cap,rows,m}=g,img=ctx.createImageData(w,h),p=img.data;
  const buf=bytes(len),v=new DataView(buf.buffer);let o=0;
  for(let r=0;r<rows;r++){
-  const k=(f*rows+r+round*7)%blockCount;
+  const k=slot(f*rows+r,round);
   buf.fill(0);v.setUint32(0,tag);v.setUint32(4,source.length);v.setUint32(8,k);
-  buf.set(source.subarray(k*cap,(k+1)*cap),12);v.setUint32(len-4,crc(buf,len-4));
+  if(k<0x80000000)buf.set(source.subarray(k*cap,(k+1)*cap),12);else encode(buf.subarray(12,len-4),k-0x80000000);
+  v.setUint32(len-4,crc(buf,len-4));
   for(let i=0;i<len;i++){
    // Whiten long constant areas, including padding.
    let b=buf[i]^((i*149+71)&255);
@@ -87,7 +122,7 @@ async function prepare(file){
  if(id!==job)return;
  source=bytes(payload.length+160);source.set(hash);source.set(new TextEncoder().encode(file.name).slice(0,127),32);
  source.set(payload,160);tag=new DataView(hash.buffer).getUint32(0);size();
- $('info').textContent=file.name+' · '+file.size.toLocaleString()+' bytes · SHA-256 '+hex(hash);
+ $('info').textContent=file.name+' · '+file.size.toLocaleString()+' bytes · '+blockCount.toLocaleString()+' strips · SHA-256 '+hex(hash);
  $('play').disabled=false
 }
 $('sample').onclick=()=>{
@@ -99,17 +134,19 @@ function tick(t){
  if(!playing)return;
  const period=1000/+$('fps').value;
  if(t>=stamp-1){
+  if(stamp)rate=rate?rate*.9+100/(t-last):1000/(t-last);last=t;
   render(frame,pass);stamp=Math.max(stamp+period,t+period*.6);
-  let count=Math.ceil(blockCount/g.rows);
-  $('position').textContent='Pass '+(pass+1)+' · '+(frame+1)+' / '+count;
+  let count=Math.ceil((blockCount+repairs)/g.rows);
+  $('position').textContent='Pass '+(pass+1)+' · '+(frame+1)+' / '+count+(rate?' · '+rate.toFixed(1)+' fps shown':'');
   if(++frame>=count){frame=0;pass++}
  }
  requestAnimationFrame(tick)
 }
 $('play').onclick=()=>{
  $('stage').hidden=false;$('stage').requestFullscreen?.().catch(()=>{});
- frame=pass=stamp=0;playing=true;$('pause').textContent='Pause';awake(true);requestAnimationFrame(tick)
+ frame=pass=stamp=rate=0;playing=true;$('pause').textContent='Pause';awake(true);requestAnimationFrame(tick)
 };
+$('repair').onchange=size;
 $('pause').onclick=()=>{playing=!playing;$('pause').textContent=playing?'Pause':'Resume';if(playing)requestAnimationFrame(tick)};
 $('end').onclick=()=>{playing=false;awake(false);$('stage').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
 document.onkeydown=e=>{if(e.key==='Escape')$('end').click()};
@@ -218,7 +255,7 @@ function reset(){
 }
 function progress(s){
  $('meter').value=s.received/s.total;
- $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.blocks+' strips'+(s.mismatch?' · '+s.confirmed+' read twice':'')
+ $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.blocks+' strips'+(s.rebuilt?' · '+s.rebuilt+' rebuilt from repairs':'')+(s.mismatch?' · '+s.confirmed+' read twice':'')
 }
 function done(s,hash){
  s.done=true;halt();$('scan').disabled=true;
@@ -248,15 +285,18 @@ async function verify(s){
  finally{s.checking=false}
 }
 function accept(id,total,k,part,sum,G=g){
- const blocks=Math.ceil(total/G.cap);
- if(total<160||total>limit+160||k>=blocks||total===tooBig)return;
+ const blocks=Math.ceil(total/G.cap),repair=k>=0x80000000;
+ // Repair strips carry 0x80 in the top byte; other values there are reserved for later schemes.
+ if(total<160||total>limit+160||(repair?k>>>24!==0x80:k>=blocks)||total===tooBig)return;
  // Strip 0 opens with the file's SHA-256, whose first four bytes are the transfer ID.
  if(k===0&&new DataView(part.buffer,part.byteOffset,4).getUint32(0)!==id)return;
  let s=state;
  if(!s){
-  try{s={id,total,blocks,data:bytes(total),sums:new Uint32Array(blocks),hits:bytes(blocks)}}
+  const groups=groupsFor(blocks);
+  try{s={id,total,blocks,groups,data:bytes(total),sums:new Uint32Array(blocks),hits:bytes(blocks),known:new Uint32Array(groups)}}
   catch{tooBig=total;report('This device could not reserve memory for a '+(total-160).toLocaleString()+'-byte file.');return}
-  Object.assign(s,{count:0,confirmed:0,received:0,gen:0,foreign:0,checking:false,mismatch:false,done:false,start:performance.now()});
+  Object.assign(s,{cap:G.cap,len:G.len,rep:new Array(groups).fill(null),queue:new Set(),timer:0,rebuilt:0,
+   count:0,confirmed:0,received:0,gen:0,foreign:0,checking:false,mismatch:false,done:false,start:performance.now()});
   state=s;
   if(G!==g){$('mode').value=G.s;size()}
   $('mode').disabled=true;status('Receiving on the '+names[G.s]+' grid.')
@@ -268,6 +308,7 @@ function accept(id,total,k,part,sum,G=g){
  }
  if(s.foreign>=3*G.rows)status('Receiving on the '+names[G.s]+' grid.');
  s.foreign=0;
+ if(repair)return store(s,k-0x80000000,part);
  const seen=s.hits[k];
  if(seen&&s.sums[k]===sum){
   // A second identical read confirms a strip. After that a disagreeing read cannot replace it.
@@ -279,19 +320,85 @@ function accept(id,total,k,part,sum,G=g){
  // A first read, or one that disagrees with a single earlier read: the newest wins until two reads agree.
  const pos=k*G.cap,n=Math.min(total-pos,G.cap);
  s.data.set(part.subarray(0,n),pos);s.sums[k]=sum;s.gen++;
- if(!seen){s.hits[k]=1;s.count++;s.received+=n}
+ if(!seen){
+  s.hits[k]=1;s.count++;s.received+=n;
+  const gi=k%s.groups,left=groupSize(s.blocks,s.groups,gi)-++s.known[gi];
+  if(!left)s.rep[gi]=null;else if(s.rep[gi]?.size>=left)plan(s,gi)
+ }
+ if(s.count===s.blocks)verify(s)
+}
+// Keep a repair strip while its group still lacks strips. Two spares, and one more after each
+// unsolvable attempt, cover the rare set of repairs that does not determine the missing strips.
+function store(s,e,part){
+ const gi=e%s.groups,left=groupSize(s.blocks,s.groups,gi)-s.known[gi];
+ if(!left)return;
+ const rep=s.rep[gi]??=new Map();
+ if(rep.has(e)||rep.size>=left+2+(rep.spare||0))return;
+ rep.set(e,part.slice(0,s.cap));
+ if(rep.size>=left)plan(s,gi)
+}
+// Rebuild groups between camera frames, about 12 ms at a time, so scanning keeps up.
+function plan(s,gi){s.queue.add(gi);if(!s.timer)s.timer=setTimeout(()=>drain(s),0)}
+function drain(s){
+ s.timer=0;
+ const end=performance.now()+12;
+ for(const gi of s.queue){
+  if(s!==state||s.done)return;
+  s.queue.delete(gi);solve(s,gi);
+  if(performance.now()>end)break
+ }
+ if(s.queue.size&&s===state&&!s.timer)s.timer=setTimeout(()=>drain(s),0)
+}
+// The CRC of the strip that would carry block i, so later direct reads can confirm a rebuilt block.
+function stripSum(s,i,payload){
+ const buf=bytes(s.len),v=new DataView(buf.buffer),n=Math.min(s.total-i*s.cap,s.cap);
+ v.setUint32(0,s.id);v.setUint32(4,s.total);v.setUint32(8,i);buf.set(payload.subarray(0,n),12);
+ return crc(buf,s.len-4)
+}
+// Solve for group gi's missing strips by Gauss-Jordan elimination over GF(256).
+function solve(s,gi){
+ const rep=s.rep[gi],groups=s.groups,K=groupSize(s.blocks,groups,gi),miss=[];
+ if(!rep)return;
+ for(let t=0;t<K;t++)if(!s.hits[gi+t*groups])miss.push(t);
+ const m=miss.length;
+ if(!m){s.rep[gi]=null;return}
+ if(rep.size<m)return;
+ // Each repair minus its known strips leaves a combination of the missing strips alone.
+ const rows=[];
+ for(const [e,data] of rep){
+  const c=coefs(s.id,e,K),d=data.slice();
+  for(let t=0;t<K;t++){const i=gi+t*groups;if(s.hits[i])addMul(d,s.data.subarray(i*s.cap,(i+1)*s.cap),c[t])}
+  rows.push({e,a:Uint8Array.from(miss,t=>c[t]),d})
+ }
+ for(let j=0;j<m;j++){
+  let p=j;while(p<rows.length&&!rows[p].a[j])p++;
+  // Unsolvable for now, about 1 time in 256 with no spare: make room for one more repair.
+  if(p===rows.length){rep.spare=(rep.spare||0)+1;return}
+  [rows[j],rows[p]]=[rows[p],rows[j]];
+  const r=rows[j],f=inv(r.a[j]);scale(r.a,f);scale(r.d,f);
+  for(let q=0;q<rows.length;q++){const x=rows[q].a[j];if(q!==j&&x){addMul(rows[q].a,r.a,x);addMul(rows[q].d,r.d,x)}}
+ }
+ // A rebuilt strip counts as one read: a later direct read confirms it or replaces it.
+ for(let j=0;j<m;j++){
+  const i=gi+miss[j]*groups,pos=i*s.cap,n=Math.min(s.total-pos,s.cap);
+  s.data.set(rows[j].d.subarray(0,n),pos);s.sums[i]=stripSum(s,i,rows[j].d);
+  s.hits[i]=1;s.count++;s.received+=n;s.gen++
+ }
+ s.known[gi]=K;s.rep[gi]=null;s.rebuilt+=m;
  if(s.count===s.blocks)verify(s)
 }
 function capture(token){
  if(token!==epoch)return;
  try{
   if(video.readyState>=2){
-   const w=video.videoWidth,h=video.videoHeight;
+   const w=video.videoWidth,h=video.videoHeight,t0=performance.now();
    if(scratch.width!==w||scratch.height!==h){scratch.width=w;scratch.height=h}
    grab.drawImage(video,0,0);
    const result=scan(grab.getImageData(0,0,w,h).data,w,h);
+   // Readback plus decoding time. Near or above the camera's frame interval, frames are being skipped.
+   const ms=Math.round(performance.now()-t0);
    if(state)progress(state);
-   if(token===epoch)$('message').textContent=result<0?'Show all four green squares':result===0?'No readable strips: check focus, glare and distance':result+' / '+g.rows+' strips valid · '+w+' × '+h
+   if(token===epoch)$('message').textContent=(result<0?'Show all four green squares':result===0?'No readable strips: check focus, glare and distance':result+' / '+g.rows+' strips valid · '+w+' × '+h)+' · '+ms+' ms'
   }
  }catch(err){report(err)} // One bad frame must not end the scan.
  if(token!==epoch)return;
