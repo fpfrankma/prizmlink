@@ -328,7 +328,7 @@ function report(err){$('status').textContent=$('info').textContent=String(err)}
 // its time in ms, then status (0 no markers, 1 no strips, 2 strips) | ms spent reading it << 2 | camera frames
 // skipped before it << 10 | strips << 18. With strips, two more words mark the screen rows that were read,
 // row 0 at the top, and then comes each strip's number in row order. No file contents are kept.
-const log={words:new Uint32Array(65536),n:0,start:0,wall:0,full:false,shot:[],hits:new Float32Array(48),tries:0,camera:null};
+const log={words:new Uint32Array(65536),n:0,start:0,wall:0,full:false,shot:[],hits:new Float32Array(48),tries:0,camera:null,last:new Map(),recent:[]};
 function record(result,ms,skipped){
  const shot=log.shot,count=shot.length/2,now=performance.now();
  if(!log.start){log.start=now;log.wall=Date.now()}
@@ -346,7 +346,11 @@ function record(result,ms,skipped){
    for(let i=1;i<shot.length;i+=2)w[log.n++]=shot[i]
   }
  }
+ // Whether this camera frame shows a new display frame: the same strips in the same rows mean the same one.
+ let same=0;for(let i=0;i<shot.length;i+=2)if(log.last.get(shot[i])===shot[i+1])same++;
+ log.recent.push([now,count?(same*2<count?1:0):-1]);if(log.recent.length>90)log.recent.shift();
  if(count){
+  log.last.clear();for(let i=0;i<shot.length;i+=2)log.last.set(shot[i],shot[i+1]);
   // How often each screen row has been read lately, weighted toward the last fifty frames.
   log.tries=log.tries*.98+1;
   for(let r=0;r<g.rows;r++)log.hits[r]*=.98;
@@ -367,7 +371,29 @@ function health(){
  }
  // Runs of weak rows, as 30–33.
  const runs=weak.filter((r,i)=>r-1!==weak[i-1]).map(a=>{let b=a;while(weak.includes(b+1))b++;return b>a?a+'–'+b:a});
- $('health').textContent=weak.length&&weak.length<R/2?'Rows '+runs.join(', ')+' of '+R+', counted from the top, are rarely read. Check for glare or a cut-off edge there.':''
+ $('health').textContent=(weak.length&&weak.length<R/2?'Rows '+runs.join(', ')+' of '+R+', counted from the top, are rarely read. Check for glare or a cut-off edge there. ':'')+pace(log.recent)
+}
+// New display frames per second over the last camera frames, to compare with the Mac's "fps shown": the
+// difference is frames the phone missed. A camera that sees each display frame only once is at its limit.
+function pace(recent){
+ const seen=recent.filter(x=>x[1]>=0);
+ if(seen.length<30)return '';
+ const fresh=seen.filter(x=>x[1]).length,share=fresh/seen.length,rate=fresh*1000*(recent.length-1)/recent.length/Math.max(1,recent.at(-1)[0]-recent[0][0]);
+ return 'Seeing '+rate.toFixed(0)+' new display frames/s; compare with fps shown on the Mac. '+
+  (share>.85?'The camera catches each one about once, at its limit: if the counts differ much, try a lower Frames/s on the Mac.':
+   share<.4?'The camera sees each one about '+(1/share).toFixed(1)+' times: a higher Frames/s on the Mac may be faster.':'')
+}
+// Strips still needed: for each group, its size less the strips known and the repairs held for it.
+// From how fast that falls over the last few seconds, the time left.
+function remaining(s,now){
+ let need=0;
+ for(let gi=0;gi<s.groups;gi++){const left=groupSize(s.blocks,s.groups,gi)-s.known[gi]-(s.rep[gi]?.size||0);if(left>0)need+=left}
+ const h=s.pace??=[];
+ if(!h.length||now-h.at(-1)[0]>=250){h.push([now,need]);if(h.length>24)h.shift()}
+ const rate=h.length<8?0:(h[0][1]-need)/(now-h[0][0]);
+ if(!need||rate<=0)return '';
+ const sec=Math.ceil(need/rate/1000);
+ return ' · about '+(sec>=60?Math.floor(sec/60)+' min '+sec%60+' s':sec+' s')+' left'
 }
 function logFile(){
  const s=state,head=new TextEncoder().encode(JSON.stringify({format:'prismlink-log 1',agent:navigator.userAgent,time:new Date(log.wall).toISOString(),
@@ -383,12 +409,12 @@ function halt(){
 function reset(){
  halt();state=null;tooBig=0;$('mode').disabled=false;$('scan').disabled=false;
  $('meter').value=0;$('stats').textContent='';$('message').textContent='Ready to scan';status('');
- log.n=log.start=log.tries=0;log.full=false;log.hits.fill(0);log.shot.length=0;$('rows').hidden=$('savelog').hidden=true;$('health').textContent='';
+ log.n=log.start=log.tries=0;log.full=false;log.hits.fill(0);log.shot.length=0;log.recent.length=0;log.last.clear();$('rows').hidden=$('savelog').hidden=true;$('health').textContent='';
  if(!$('save').hidden)URL.revokeObjectURL($('save').href);$('save').hidden=true
 }
 function progress(s){
  $('meter').value=s.received/s.total;
- $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.blocks+' strips'+(s.rebuilt?' · '+s.rebuilt+' rebuilt from repairs':'')+(s.mismatch?' · '+s.confirmed+' read twice':'')
+ $('stats').textContent=(100*$('meter').value).toFixed(2)+'% · '+(s.received/Math.max(1,performance.now()-s.start)).toFixed(1)+' KB/s · '+s.count+' / '+s.blocks+' strips'+(s.rebuilt?' · '+s.rebuilt+' rebuilt from repairs':'')+(s.mismatch?' · '+s.confirmed+' read twice':'')+(s.done?'':remaining(s,performance.now()))
 }
 function done(s,hash){
  s.done=true;halt();$('scan').disabled=true;

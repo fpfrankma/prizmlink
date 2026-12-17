@@ -151,6 +151,16 @@ async function suite(){
   }
   assert.equal(words[at+1]&3,0);assert.equal(at+2,words.length);
   health();assert.match($('health').textContent,/^Rows 3 of/);
+  // Pacing: 60 camera frames a second, each display frame seen twice, then every one new.
+  const twice=Array.from({length:60},(_,i)=>[i*1000/60,i%2]),once=twice.map(([t])=>[t,1]);
+  assert.match(pace(twice),/^Seeing 30 new display frames\/s; compare/);assert.doesNotMatch(pace(twice),/lower|higher/);
+  assert.match(pace(once),/lower Frames\/s/);assert.match(pace(twice.map(([t],i)=>[t,i%3===0?1:0])),/higher Frames\/s/);
+  assert.equal(pace(twice.slice(0,10)),'');
+  // Time left: 1,000 strips still needed, falling by 100 a second.
+  const fake={groups:1,blocks:1000,known:new Uint32Array([0]),rep:[null]};
+  for(let i=0;i<8;i++){fake.known[0]=i*25;remaining(fake,i*250)}
+  fake.known[0]=200;assert.equal(remaining(fake,2000),' · about 8 s left');
+  fake.known[0]=1000;assert.equal(remaining(fake,2250),'');
   restart();assert.equal(log.n,0);
 
   for(let a=1;a<256;a++)assert.equal(MUL[a<<8|inv(a)],1);
