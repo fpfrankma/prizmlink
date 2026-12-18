@@ -51,3 +51,7 @@ This is a prototype. No encryption, sender authentication or persistent resume. 
 - Optional browser test with Python Playwright and Chromium installed: `python3 test.py`. This exercises browser canvas and downloads, including the diagnostics log, with synthetic frames, with repair strips off and at 25%.
 - research/ holds the layout lab (`node research/layout-lab.mjs`, scoring strip orders against screen and camera faults, with the order loaded from index.html), the log analyzer, and `node research/synthetic-log.mjs out.bin` to make a log with known faults for checking the analyzer. Neither test substitutes for a physical camera.
 - To serve the browser receiver, enable GitHub Pages from main at / (root) in Settings → Pages, or run `sh publish.sh` in a clone with an authenticated GitHub CLI. After deployment, open the Pages URL with #receive on iPhone. Keep private files outside the repository.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
